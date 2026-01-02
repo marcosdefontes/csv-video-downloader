@@ -9,17 +9,35 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const CSV_PATH = process.argv[2]; // CSV vem como argumento
-const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR;
+const CSV_PATH = process.argv.slice(2).join(" "); // aceita caminho com espaços
+const DOWNLOAD_DIR_RAW = process.env.DOWNLOAD_DIR;
 const CONCURRENCY = 3;
+
+// Nomes das colunas do seu CSV
+const COL_A = "aula";
+const COL_B = "descricao";
+const COL_C = "video";
+const COL_D = "titulo_video";
+const COL_URL = "url_720p";
 
 if (!CSV_PATH) {
     console.error("Uso: node download.mjs <arquivo.csv>");
     process.exit(1);
 }
-
-if (!DOWNLOAD_DIR) {
+if (!DOWNLOAD_DIR_RAW) {
     console.error("Erro: defina DOWNLOAD_DIR no arquivo .env");
+    process.exit(1);
+}
+
+// Normaliza caminho do destino
+const DOWNLOAD_DIR = path.resolve(DOWNLOAD_DIR_RAW);
+
+if (!fs.existsSync(CSV_PATH)) {
+    console.error("Erro: CSV não encontrado:", CSV_PATH);
+    process.exit(1);
+}
+if (!fs.statSync(CSV_PATH).isFile()) {
+    console.error("Erro: o caminho informado não é um arquivo:", CSV_PATH);
     process.exit(1);
 }
 
@@ -41,45 +59,27 @@ function formatMB(bytes) {
     return (bytes / 1024 / 1024).toFixed(1);
 }
 
-// Remove acentos + troca espaços por hífen + limpa caracteres ruins
 function slugPart(value) {
     const s = String(value ?? "").trim();
-
-    // remove acentos
     const noAccents = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-
-    // espaços -> hífen
     const withHyphen = noAccents.replace(/\s+/g, "-");
-
-    // remove caracteres que podem quebrar nome de arquivo/URL
     const cleaned = withHyphen.replace(/[^a-zA-Z0-9._-]/g, "");
-
-    // colapsa hífens repetidos
     const collapsed = cleaned.replace(/-+/g, "-").replace(/^-|-$/g, "");
-
-    // sanitize garante compatibilidade com Windows também
     return sanitize(collapsed);
 }
 
-// Coluna C: pega número e formata com 2 dígitos
-function twoDigitFromColumnC(value) {
+function twoDigitFromVideo(value) {
     const s = String(value ?? "");
     const m = s.match(/(\d+)/);
     const n = m ? Number(m[1]) : 0;
     return String(n).padStart(2, "0");
 }
 
-// Nome: [A]-[B]-[Cnum]-[D]
-function buildFileNameFromRow(row, ext) {
-    const colA = row[0];
-    const colB = row[1];
-    const colC = row[2];
-    const colD = row[3];
-
-    const a = slugPart(colA);
-    const b = slugPart(colB);
-    const c = twoDigitFromColumnC(colC);
-    const d = slugPart(colD);
+function buildFileName(row, ext) {
+    const a = slugPart(row[COL_A]);
+    const b = slugPart(row[COL_B]);
+    const c = twoDigitFromVideo(row[COL_C]); // só número com 2 dígitos
+    const d = slugPart(row[COL_D]);
 
     const base = [a, b, c, d].filter(Boolean).join("-");
     return `${base}${ext}`;
@@ -90,16 +90,17 @@ function looksLikeUrl(value) {
     return /^https?:\/\//i.test(s);
 }
 
-async function readCsvAsRows(file) {
+async function readCsvObjects(file) {
     const rows = [];
     await new Promise((resolve, reject) => {
         fs.createReadStream(file)
             .pipe(
                 parse({
-                    columns: false, // importante: vamos trabalhar por POSIÇÃO (A,B,C,D,E)
+                    columns: true,        // ✅ usa cabeçalho
+                    delimiter: ";",       // ✅ seu CSV é ;
                     skip_empty_lines: true,
                     trim: true,
-                    delimiters: [";"],
+                    bom: true,
                 })
             )
             .on("data", (row) => rows.push(row))
@@ -110,8 +111,23 @@ async function readCsvAsRows(file) {
 }
 
 async function downloadFile({ url, dest, bar }) {
-    const res = await fetch(url);
-    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    const res = await fetch(url, {
+        redirect: "follow",
+        headers: {
+            "User-Agent":
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+            // Referer ajuda quando o CDN protege hotlinking
+            "Referer": "https://www.estrategiaconcursos.com.br/",
+            // Range ajuda quando o servidor espera download “streaming”
+            "Range": "bytes=0-"
+        },
+    });
+    if (!res.ok || !res.body) {
+        const txt = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status} ${res.statusText} | ${txt.slice(0, 200)}`);
+    }
 
     const total = Number(res.headers.get("content-length") || 0);
     bar.setTotal(total || 1);
@@ -139,15 +155,9 @@ async function downloadFile({ url, dest, bar }) {
 (async () => {
     await ensureDir(DOWNLOAD_DIR);
 
-    let rows = await readCsvAsRows(CSV_PATH);
-    console.log(`ℹ️  ${rows.length} linhas lidas do CSV.`);
-    console.log("Exemplo primeira linha:", rows[0]);
-    console.log("URL (col E) da primeira linha:", rows[0]?.[4]);
+    const rows = await readCsvObjects(CSV_PATH);
+    console.log("Linhas lidas:", rows.length);
 
-    // Se a primeira linha não parece ter URL na coluna E, assume que é cabeçalho e remove
-    if (rows.length && !looksLikeUrl(rows[0]?.[4])) {
-        rows = rows.slice(1);
-    }
 
     const multibar = new cliProgress.MultiBar(
         {
@@ -162,11 +172,11 @@ async function downloadFile({ url, dest, bar }) {
 
     const tasks = rows.map((row) =>
         limit(async () => {
-            const url = row?.[4]; // coluna E
+            const url = row[COL_URL];
             if (!looksLikeUrl(url)) return;
 
             const ext = extFromUrl(url);
-            const filename = buildFileNameFromRow(row, ext);
+            const filename = buildFileName(row, ext);
             const dest = path.join(DOWNLOAD_DIR, filename);
 
             if (fs.existsSync(dest)) {
@@ -175,7 +185,7 @@ async function downloadFile({ url, dest, bar }) {
             }
 
             const bar = multibar.create(1, 0, {
-                filename: filename.slice(0, 40).padEnd(40, " "),
+                filename: filename.slice(0, 44).padEnd(44, " "),
                 mbDone: "0.0",
                 mbTotal: "?",
             });
@@ -183,7 +193,11 @@ async function downloadFile({ url, dest, bar }) {
             try {
                 await downloadFile({ url, dest, bar });
             } catch (e) {
-                console.error(`❌ Falha: ${filename} (${String(e.message || e)})`);
+                const cause = e?.cause;
+                const extra = cause
+                    ? ` | cause: ${cause.code || ""} ${cause.message || cause}`
+                    : "";
+                console.error(`❌ Falha: ${filename} (${e?.message || e}${extra})`);
                 if (fs.existsSync(dest)) {
                     try { fs.unlinkSync(dest); } catch { }
                 }
@@ -195,7 +209,6 @@ async function downloadFile({ url, dest, bar }) {
 
     await Promise.all(tasks);
     multibar.stop();
-
     console.log("\n✅ Downloads finalizados!");
 })().catch((err) => {
     console.error("Erro fatal:", err);
